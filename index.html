@@ -1,0 +1,704 @@
+<!DOCTYPE html>
+<html lang="bs">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>CNC Evidencija & Zarada</title>
+</head>
+<body style="margin:0; padding:20px 16px 80px 16px; background-color:#020617; color:#f1f5f9; font-family:system-ui,-apple-system,sans-serif; min-height:100vh;">
+
+  <div style="max-width:1024px; margin:0 auto;">
+    <!-- HEADER -->
+    <header style="display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:16px; padding-bottom:20px; border-bottom:1px solid #1e293b;">
+      <div>
+        <h1 style="font-size:22px; font-weight:700; color:#ffffff; margin:0;">⚙️ CNC Evidencija & Zarada</h1>
+        <p style="font-size:13px; color:#94a3b8; margin:4px 0 0 0;">Lično praćenje smjena, mašine, naloga (450 min) i plate</p>
+      </div>
+
+      <div style="display:flex; flex-wrap:wrap; align-items:center; gap:8px;">
+        <input type="month" id="selectedMonth" onchange="changeMonth(this.value)" style="background:#0f172a; border:1px solid #334155; border-radius:8px; padding:7px 10px; font-size:14px; color:#fff; outline:none;" />
+        <button onclick="exportBackup()" style="background:#1e293b; color:#e2e8f0; border:1px solid #334155; border-radius:8px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer;">⬇ Backup</button>
+        <label style="background:#1e293b; color:#e2e8f0; border:1px solid #334155; border-radius:8px; padding:7px 12px; font-size:12px; font-weight:600; cursor:pointer;">
+          ⬆ Učitaj
+          <input type="file" accept=".json" onchange="importBackup(event)" style="display:none;" />
+        </label>
+      </div>
+    </header>
+
+    <!-- NAVIGACIJA (5 TABOVA) -->
+    <nav id="navTabs" style="display:grid; grid-template-columns:repeat(5, 1fr); gap:6px; background:#0f172a; padding:6px; border-radius:12px; border:1px solid #1e293b; margin:20px 0;">
+      <button onclick="switchTab(1)" data-tab="1" style="padding:10px 4px; border-radius:8px; border:none; font-size:12px; font-weight:600; cursor:pointer; background:#059669; color:#fff;">📊 Pregled</button>
+      <button onclick="switchTab(2)" data-tab="2" style="padding:10px 4px; border-radius:8px; border:none; font-size:12px; font-weight:600; cursor:pointer; background:transparent; color:#94a3b8;">⚙️ Mašina %</button>
+      <button onclick="switchTab(3)" data-tab="3" style="padding:10px 4px; border-radius:8px; border:none; font-size:12px; font-weight:600; cursor:pointer; background:transparent; color:#94a3b8;">💰 Zarada</button>
+      <button onclick="switchTab(4)" data-tab="4" style="padding:10px 4px; border-radius:8px; border:none; font-size:12px; font-weight:600; cursor:pointer; background:transparent; color:#94a3b8;">📋 Nalozi 450m</button>
+      <button onclick="switchTab(5)" data-tab="5" style="padding:10px 4px; border-radius:8px; border:none; font-size:12px; font-weight:600; cursor:pointer; background:transparent; color:#94a3b8;">📈 Poređenje</button>
+    </nav>
+
+    <!-- SADRŽAJ TABOVA -->
+    <main id="appContent"></main>
+  </div>
+
+  <script>
+    const STORAGE_KEY = "cnc_evidencija_html_v1";
+    const todayStr = new Date().toISOString().split("T")[0];
+
+    let activeTab = 1;
+    let selectedMonth = todayStr.slice(0, 7);
+    let selectedOrderDate = todayStr;
+    let showSettings = false;
+
+    const DEFAULT_DATA = {
+      machineLogs: [],
+      shiftLogs: [],
+      workOrders: [],
+      settings: {
+        hourlyRate: 7.5,
+        mealAllowancePerDay: 12,
+        transportMonthly: 60,
+        nightBonusPercent: 30,
+        sickLeavePenaltyPercent: 20,
+        weekendBonusPercent: 0,
+        dailyNormMinutes: 450
+      },
+      actualSalaries: []
+    };
+
+    let data = loadData();
+
+    function loadData() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          return {
+            ...DEFAULT_DATA,
+            ...parsed,
+            settings: { ...DEFAULT_DATA.settings, ...(parsed.settings || {}) }
+          };
+        }
+      } catch (e) {
+        console.error(e);
+      }
+      return JSON.parse(JSON.stringify(DEFAULT_DATA));
+    }
+
+    function saveData() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      render();
+    }
+
+    function changeMonth(val) {
+      if (val) {
+        selectedMonth = val;
+        render();
+      }
+    }
+
+    function switchTab(tabNum) {
+      activeTab = tabNum;
+      const buttons = document.querySelectorAll("#navTabs button");
+      buttons.forEach(btn => {
+        const isCurrent = Number(btn.dataset.tab) === activeTab;
+        btn.style.background = isCurrent ? "#059669" : "transparent";
+        btn.style.color = isCurrent ? "#ffffff" : "#94a3b8";
+      });
+      render();
+    }
+
+    function calculateShiftPay(log) {
+      const s = data.settings;
+      let mult = 1;
+      if (log.type === "nocna") mult = 1 + s.nightBonusPercent / 100;
+      if (log.type === "bolovanje") mult = 1 - s.sickLeavePenaltyPercent / 100;
+      if (log.type === "vikend") mult = 1 + s.weekendBonusPercent / 100;
+
+      const basePay = log.hours * s.hourlyRate * mult;
+      const meal = log.type === "bolovanje" ? 0 : s.mealAllowancePerDay;
+      return { basePay, meal, total: basePay + meal };
+    }
+
+    function getMonthlyStats() {
+      const mShifts = data.shiftLogs.filter(s => s.date.startsWith(selectedMonth)).sort((a, b) => b.date.localeCompare(a.date));
+      const mMachines = data.machineLogs.filter(m => m.date.startsWith(selectedMonth)).sort((a, b) => b.date.localeCompare(a.date));
+      const mOrders = data.workOrders.filter(o => o.date.startsWith(selectedMonth)).sort((a, b) => b.date.localeCompare(a.date));
+
+      let totalHours = 0, totalBasePay = 0, totalMeals = 0, workDays = 0;
+      mShifts.forEach(l => {
+        totalHours += l.hours;
+        const p = calculateShiftPay(l);
+        totalBasePay += p.basePay;
+        totalMeals += p.meal;
+        if (l.type !== "bolovanje") workDays++;
+      });
+      const transport = mShifts.length > 0 ? data.settings.transportMonthly : 0;
+      const grandTotal = totalBasePay + totalMeals + transport;
+
+      let totalRunMin = 0, totalShiftMin = 0;
+      mMachines.forEach(m => {
+        totalRunMin += m.programMinutes * m.cycles;
+        totalShiftMin += m.shiftHours * 60;
+      });
+      const avgMachineEff = totalShiftMin > 0 ? (totalRunMin / totalShiftMin) * 100 : 0;
+
+      const checkedOrders = mOrders.filter(o => o.checked);
+      const totalCheckedMin = checkedOrders.reduce((a, b) => a + b.orderMinutes, 0);
+      const uniqueDays = new Set(mOrders.map(o => o.date)).size;
+      const targetMinutes = uniqueDays * data.settings.dailyNormMinutes;
+      const normPercent = targetMinutes > 0 ? (totalCheckedMin / targetMinutes) * 100 : 0;
+
+      const totalGood = mOrders.reduce((a, b) => a + b.goodPieces, 0);
+      const totalBad = mOrders.reduce((a, b) => a + b.badPieces, 0);
+      const totalPieces = totalGood + totalBad;
+      const passRate = totalPieces > 0 ? (totalGood / totalPieces) * 100 : 100;
+
+      return {
+        mShifts, mMachines, mOrders,
+        totalHours, totalBasePay, totalMeals, transport, grandTotal, workDays,
+        totalRunMin, avgMachineEff,
+        totalCheckedMin, targetMinutes, normPercent, totalGood, totalBad, totalPieces, passRate
+      };
+    }
+
+    // --- AKCIJE ---
+
+    function addMachineLog(e) {
+      e.preventDefault();
+      const date = document.getElementById("mDate").value;
+      const shift = document.getElementById("mShift").value;
+      const shiftHours = parseFloat(document.getElementById("mShiftHours").value);
+      const partName = document.getElementById("mPart").value.trim();
+      const programMinutes = parseFloat(document.getElementById("mProgMin").value);
+      const cycles = parseInt(document.getElementById("mCycles").value) || 1;
+      if (!partName || isNaN(programMinutes) || isNaN(shiftHours) || shiftHours <= 0) return;
+
+      data.machineLogs.unshift({ id: Date.now().toString(), date, shift, shiftHours, partName, programMinutes, cycles });
+      saveData();
+    }
+
+    function deleteMachineLog(id) {
+      data.machineLogs = data.machineLogs.filter(x => x.id !== id);
+      saveData();
+    }
+
+    function addShiftLog(e) {
+      e.preventDefault();
+      const date = document.getElementById("sDate").value;
+      const hours = parseFloat(document.getElementById("sHours").value);
+      const type = document.getElementById("sType").value;
+      const note = document.getElementById("sNote").value.trim();
+      if (isNaN(hours) || hours <= 0) return;
+
+      data.shiftLogs.unshift({ id: Date.now().toString(), date, hours, type, note });
+      saveData();
+    }
+
+    function deleteShiftLog(id) {
+      data.shiftLogs = data.shiftLogs.filter(x => x.id !== id);
+      saveData();
+    }
+
+    function updateSetting(key, val) {
+      data.settings[key] = parseFloat(val) || 0;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+    }
+
+    function toggleSettings() {
+      showSettings = !showSettings;
+      render();
+    }
+
+    function changeOrderDate(val) {
+      if (val) {
+        selectedOrderDate = val;
+        render();
+      }
+    }
+
+    function addWorkOrder(e) {
+      e.preventDefault();
+      const partName = document.getElementById("oPart").value.trim();
+      const orderMinutes = parseFloat(document.getElementById("oMinutes").value);
+      const goodPieces = parseInt(document.getElementById("oGood").value) || 0;
+      const badPieces = parseInt(document.getElementById("oBad").value) || 0;
+      const checked = document.getElementById("oChecked").checked;
+      if (!partName || isNaN(orderMinutes) || orderMinutes <= 0) return;
+
+      data.workOrders.unshift({
+        id: Date.now().toString(),
+        date: selectedOrderDate,
+        partName,
+        orderMinutes,
+        checked,
+        goodPieces,
+        badPieces
+      });
+      saveData();
+    }
+
+    function toggleOrderChecked(id) {
+      data.workOrders = data.workOrders.map(o => o.id === id ? { ...o, checked: !o.checked } : o);
+      saveData();
+    }
+
+    function deleteWorkOrder(id) {
+      data.workOrders = data.workOrders.filter(x => x.id !== id);
+      saveData();
+    }
+
+    function saveActualSalary(e) {
+      e.preventDefault();
+      const actualPaid = parseFloat(document.getElementById("actualPaidInput").value);
+      const note = document.getElementById("actualNoteInput").value.trim();
+      if (isNaN(actualPaid) || actualPaid < 0) return;
+
+      data.actualSalaries = data.actualSalaries.filter(a => a.month !== selectedMonth);
+      data.actualSalaries.push({ month: selectedMonth, actualPaid, note });
+      saveData();
+    }
+
+    function exportBackup() {
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `cnc-evidencija-backup-${todayStr}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    }
+
+    function importBackup(e) {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = ev => {
+        try {
+          const parsed = JSON.parse(ev.target.result);
+          if (parsed.shiftLogs && parsed.machineLogs && parsed.workOrders) {
+            data = { ...DEFAULT_DATA, ...parsed };
+            saveData();
+            alert("Podaci uspješno učitani!");
+          } else {
+            alert("Neispravan backup fajl.");
+          }
+        } catch {
+          alert("Greška pri čitanju fajla.");
+        }
+      };
+      reader.readAsText(file);
+    }
+
+    // --- RENDER ---
+
+    function render() {
+      document.getElementById("selectedMonth").value = selectedMonth;
+      const stats = getMonthlyStats();
+      const container = document.getElementById("appContent");
+
+      const cardStyle = "background:#0f172a; border:1px solid #1e293b; border-radius:12px; padding:18px; margin-bottom:18px;";
+      const inputStyle = "width:100%; box-sizing:border-box; background:#020617; border:1px solid #334155; border-radius:8px; padding:9px 11px; font-size:14px; color:#fff; outline:none;";
+      const labelStyle = "display:block; font-size:12px; color:#94a3b8; margin-bottom:5px;";
+      const btnPrimary = "background:#059669; color:#fff; border:none; border-radius:8px; padding:10px 18px; font-size:14px; font-weight:600; cursor:pointer;";
+
+      // TAB 1: PREGLED
+      if (activeTab === 1) {
+        container.innerHTML = `
+          <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(210px, 1fr)); gap:14px; margin-bottom:18px;">
+            <div style="${cardStyle} margin-bottom:0;">
+              <div style="font-size:13px; color:#94a3b8;">⏱ Ukupno sati (${selectedMonth})</div>
+              <p style="font-size:28px; font-weight:700; margin:10px 0 4px 0;">${stats.totalHours.toFixed(1)} <span style="font-size:14px; color:#94a3b8;">h</span></p>
+              <span style="font-size:12px; color:#94a3b8;">${stats.workDays} radnih dana upisano</span>
+            </div>
+
+            <div style="${cardStyle} margin-bottom:0;">
+              <div style="font-size:13px; color:#94a3b8;">💰 Trenutna zarada</div>
+              <p style="font-size:28px; font-weight:700; color:#34d399; margin:10px 0 4px 0;">${stats.grandTotal.toFixed(2)} <span style="font-size:14px;">KM</span></p>
+              <span style="font-size:12px; color:#94a3b8;">Satnica + TO (${stats.totalMeals.toFixed(0)}) + Prevoz (${stats.transport})</span>
+            </div>
+
+            <div style="${cardStyle} margin-bottom:0;">
+              <div style="font-size:13px; color:#94a3b8;">📈 Produktivnost po firmi</div>
+              <p style="font-size:28px; font-weight:700; margin:10px 0 4px 0;">${stats.normPercent.toFixed(1)}%</p>
+              <span style="font-size:12px; color:#94a3b8;">Čekirano ${stats.totalCheckedMin} / ${stats.targetMinutes} min</span>
+            </div>
+
+            <div style="${cardStyle} margin-bottom:0;">
+              <div style="font-size:13px; color:#94a3b8;">⚙️ Iskorištenost mašine</div>
+              <p style="font-size:28px; font-weight:700; margin:10px 0 4px 0;">${stats.avgMachineEff.toFixed(1)}%</p>
+              <span style="font-size:12px; color:#94a3b8;">Rad programa: ${stats.totalRunMin.toFixed(0)} min</span>
+            </div>
+          </div>
+
+          <div style="${cardStyle}">
+            <h2 style="font-size:16px; margin:0 0 14px 0;">Kvalitet komada u mjesecu</h2>
+            <div style="display:flex; flex-wrap:wrap; gap:24px;">
+              <div>
+                <span style="${labelStyle}">Prošli kontrolu</span>
+                <strong style="font-size:22px; color:#34d399;">${stats.totalGood} kom</strong>
+              </div>
+              <div>
+                <span style="${labelStyle}">Blokirani / Škart</span>
+                <strong style="font-size:22px; color:#f43f5e;">${stats.totalBad} kom</strong>
+              </div>
+              <div>
+                <span style="${labelStyle}">Prolaznost</span>
+                <strong style="font-size:22px;">${stats.passRate.toFixed(1)}%</strong>
+              </div>
+            </div>
+            ${stats.totalPieces > 0 ? `
+              <div style="width:100%; height:12px; background:rgba(244,63,94,0.3); border-radius:999px; overflow:hidden; margin-top:14px;">
+                <div style="width:${stats.passRate}%; height:100%; background:#10b981;"></div>
+              </div>
+            ` : ""}
+          </div>
+        `;
+      }
+
+      // TAB 2: MAŠINA
+      if (activeTab === 2) {
+        const listHtml = stats.mMachines.length === 0
+          ? `<p style="color:#94a3b8; font-size:13px;">Nema unosa za ovaj mjesec.</p>`
+          : stats.mMachines.map(item => {
+              const totalRun = item.programMinutes * item.cycles;
+              const shiftMin = item.shiftHours * 60;
+              const eff = shiftMin > 0 ? (totalRun / shiftMin) * 100 : 0;
+              const color = eff >= 80 ? "#34d399" : eff >= 60 ? "#fbbf24" : "#f87171";
+              return `
+                <div style="padding:14px 0; border-bottom:1px solid #1e293b; display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:10px;">
+                  <div>
+                    <strong>${item.partName}</strong>
+                    <span style="font-size:12px; color:#94a3b8;"> (${item.date} • ${item.shift})</span>
+                    <div style="font-size:12px; color:#94a3b8; margin-top:4px;">
+                      Program: ${item.programMinutes} min × ${item.cycles} = ${totalRun} min od ${shiftMin} min (${item.shiftHours}h)
+                    </div>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:12px;">
+                    <strong style="font-size:18px; color:${color};">${eff.toFixed(1)}%</strong>
+                    <button onclick="deleteMachineLog('${item.id}')" style="background:none; border:none; color:#64748b; cursor:pointer; font-size:16px;">🗑</button>
+                  </div>
+                </div>
+              `;
+            }).join("");
+
+        container.innerHTML = `
+          <form onsubmit="addMachineLog(event)" style="${cardStyle}">
+            <h2 style="font-size:16px; margin:0 0 12px 0;">Unos rada mašine u smjeni</h2>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px;">
+              <div>
+                <label style="${labelStyle}">Datum</label>
+                <input type="date" id="mDate" value="${todayStr}" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Smjena</label>
+                <select id="mShift" style="${inputStyle}">
+                  <option value="1. smjena">1. smjena</option>
+                  <option value="2. smjena">2. smjena</option>
+                  <option value="3. smjena">3. smjena</option>
+                </select>
+              </div>
+              <div>
+                <label style="${labelStyle}">Sati smjene (npr. 7.5)</label>
+                <input type="number" step="0.1" id="mShiftHours" value="7.5" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Ime komada</label>
+                <input type="text" id="mPart" placeholder="npr. Prirubnica DN80" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Program (min)</label>
+                <input type="number" step="0.1" id="mProgMin" placeholder="npr. 320" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Broj ciklusa</label>
+                <input type="number" min="1" id="mCycles" value="1" style="${inputStyle}" />
+              </div>
+            </div>
+            <div style="margin-top:14px; text-align:right;">
+              <button type="submit" style="${btnPrimary}">+ Dodaj unos mašine</button>
+            </div>
+          </form>
+
+          <div style="${cardStyle}">
+            <div style="display:flex; justify-content:space-between; margin-bottom:10px;">
+              <h3 style="font-size:16px; margin:0;">Statistika rada mašine (${selectedMonth})</h3>
+              <strong style="color:#34d399;">Prosjek: ${stats.avgMachineEff.toFixed(1)}%</strong>
+            </div>
+            ${listHtml}
+          </div>
+        `;
+      }
+
+      // TAB 3: ZARADA
+      if (activeTab === 3) {
+        const s = data.settings;
+        const shiftsHtml = stats.mShifts.length === 0
+          ? `<p style="color:#94a3b8; font-size:13px;">Nema upisanih radnih dana.</p>`
+          : stats.mShifts.map(log => {
+              const pay = calculateShiftPay(log);
+              return `
+                <div style="padding:14px 0; border-bottom:1px solid #1e293b; display:flex; justify-content:space-between; align-items:center; gap:10px;">
+                  <div>
+                    <strong>${log.date}</strong> •
+                    <span style="color:#38bdf8; font-size:13px;">${log.type.toUpperCase()}</span> •
+                    <span style="color:#94a3b8; font-size:13px;">${log.hours} h</span>
+                    ${log.note ? `<div style="font-size:12px; color:#94a3b8;">${log.note}</div>` : ""}
+                  </div>
+                  <div style="display:flex; align-items:center; gap:12px;">
+                    <div style="text-align:right;">
+                      <strong style="color:#34d399;">${pay.total.toFixed(2)} KM</strong>
+                      <div style="font-size:11px; color:#94a3b8;">(${pay.basePay.toFixed(2)} + ${pay.meal.toFixed(2)} TO)</div>
+                    </div>
+                    <button onclick="deleteShiftLog('${log.id}')" style="background:none; border:none; color:#64748b; cursor:pointer; font-size:16px;">🗑</button>
+                  </div>
+                </div>
+              `;
+            }).join("");
+
+        container.innerHTML = `
+          <div style="${cardStyle}">
+            <div style="display:flex; justify-content:space-between; align-items:center; gap:10px;">
+              <div>
+                <h2 style="font-size:16px; margin:0;">Postavke satnice i dodataka</h2>
+                <p style="font-size:12px; color:#94a3b8; margin:4px 0 0 0;">
+                  Satnica: ${s.hourlyRate} KM | TO: ${s.mealAllowancePerDay} KM | Prevoz: ${s.transportMonthly} KM | Noćna: +${s.nightBonusPercent}% | Bolovanje: -${s.sickLeavePenaltyPercent}%
+                </p>
+              </div>
+              <button onclick="toggleSettings()" style="background:#1e293b; color:#e2e8f0; border:1px solid #334155; border-radius:8px; padding:7px 12px; font-size:12px; cursor:pointer;">
+                ${showSettings ? "Sačuvaj i zatvori" : "⚙ Uredi"}
+              </button>
+            </div>
+
+            ${showSettings ? `
+              <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-top:14px; padding-top:14px; border-top:1px solid #1e293b;">
+                <div><label style="${labelStyle}">Satnica (KM)</label><input type="number" step="0.1" value="${s.hourlyRate}" onchange="updateSetting('hourlyRate', this.value)" style="${inputStyle}" /></div>
+                <div><label style="${labelStyle}">Topli obrok / dan (KM)</label><input type="number" step="0.5" value="${s.mealAllowancePerDay}" onchange="updateSetting('mealAllowancePerDay', this.value)" style="${inputStyle}" /></div>
+                <div><label style="${labelStyle}">Prevoz mjesečno (KM)</label><input type="number" value="${s.transportMonthly}" onchange="updateSetting('transportMonthly', this.value)" style="${inputStyle}" /></div>
+                <div><label style="${labelStyle}">Noćna smjena (+%)</label><input type="number" value="${s.nightBonusPercent}" onchange="updateSetting('nightBonusPercent', this.value)" style="${inputStyle}" /></div>
+                <div><label style="${labelStyle}">Bolovanje (-%)</label><input type="number" value="${s.sickLeavePenaltyPercent}" onchange="updateSetting('sickLeavePenaltyPercent', this.value)" style="${inputStyle}" /></div>
+                <div><label style="${labelStyle}">Vikend / prekovr. (+%)</label><input type="number" value="${s.weekendBonusPercent}" onchange="updateSetting('weekendBonusPercent', this.value)" style="${inputStyle}" /></div>
+              </div>
+            ` : ""}
+          </div>
+
+          <form onsubmit="addShiftLog(event)" style="${cardStyle}">
+            <h2 style="font-size:16px; margin:0 0 12px 0;">Unesi radni dan / smjenu</h2>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:12px;">
+              <div>
+                <label style="${labelStyle}">Datum</label>
+                <input type="date" id="sDate" value="${todayStr}" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Sati u firmi</label>
+                <input type="number" step="0.5" id="sHours" value="8" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Vrsta obračuna</label>
+                <select id="sType" style="${inputStyle}">
+                  <option value="redovna">Redovna (100%)</option>
+                  <option value="nocna">Noćna (+${s.nightBonusPercent}%)</option>
+                  <option value="bolovanje">Bolovanje (-${s.sickLeavePenaltyPercent}%)</option>
+                  <option value="vikend">Vikend (+${s.weekendBonusPercent}%)</option>
+                </select>
+              </div>
+              <div>
+                <label style="${labelStyle}">Napomena</label>
+                <input type="text" id="sNote" placeholder="npr. Haas UMC-750" style="${inputStyle}" />
+              </div>
+            </div>
+            <div style="margin-top:14px; text-align:right;">
+              <button type="submit" style="${btnPrimary}">+ Sačuvaj dan</button>
+            </div>
+          </form>
+
+          <div style="${cardStyle}">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; margin-bottom:10px;">
+              <h3 style="font-size:16px; margin:0;">Evidencija dana (${selectedMonth})</h3>
+              <strong style="color:#34d399;">Ukupno: ${stats.grandTotal.toFixed(2)} KM</strong>
+            </div>
+            ${shiftsHtml}
+          </div>
+        `;
+      }
+
+      // TAB 4: NALOZI 450 MIN
+      if (activeTab === 4) {
+        const dayOrders = data.workOrders.filter(o => o.date === selectedOrderDate);
+        const checkedMin = dayOrders.filter(o => o.checked).reduce((a, b) => a + b.orderMinutes, 0);
+        const normPct = (checkedMin / data.settings.dailyNormMinutes) * 100;
+
+        const ordersHtml = dayOrders.length === 0
+          ? `<p style="color:#94a3b8; font-size:13px;">Nema unesenih naloga za ovaj datum.</p>`
+          : dayOrders.map(order => {
+              const totalPieces = order.goodPieces + order.badPieces;
+              const greenBoxes = Array(Math.min(order.goodPieces, 50)).fill(`<span style="width:11px; height:11px; background:#10b981; border-radius:2px; display:inline-block;"></span>`).join("");
+              const redBoxes = Array(Math.min(order.badPieces, 50)).fill(`<span style="width:11px; height:11px; background:#f43f5e; border-radius:2px; display:inline-block;"></span>`).join("");
+
+              return `
+                <div style="padding:14px 0; border-bottom:1px solid #1e293b; display:flex; justify-content:space-between; align-items:flex-start; gap:10px;">
+                  <div style="display:flex; align-items:flex-start; gap:10px;">
+                    <button onclick="toggleOrderChecked('${order.id}')" style="background:none; border:none; cursor:pointer; font-size:20px; padding:0;">
+                      ${order.checked ? "✅" : "⬜"}
+                    </button>
+                    <div>
+                      <div>
+                        <strong>${order.partName}</strong>
+                        <span style="font-size:12px; color:${order.checked ? "#34d399" : "#94a3b8"};"> [${order.checked ? "Čekirano" : "Nije čekirano"}]</span>
+                        <span style="font-size:12px; color:#38bdf8; font-weight:600;"> (${order.orderMinutes} min)</span>
+                      </div>
+                      ${totalPieces > 0 ? `
+                        <div style="margin-top:6px;">
+                          <div style="font-size:12px; margin-bottom:4px;">
+                            Od ${totalPieces} kom: <strong style="color:#34d399;">${order.goodPieces} prošli</strong> • <strong style="color:#f43f5e;">${order.badPieces} blokirani</strong>
+                          </div>
+                          <div style="display:flex; flex-wrap:wrap; gap:3px;">${greenBoxes}${redBoxes}</div>
+                        </div>
+                      ` : ""}
+                    </div>
+                  </div>
+                  <button onclick="deleteWorkOrder('${order.id}')" style="background:none; border:none; color:#64748b; cursor:pointer; font-size:16px;">🗑</button>
+                </div>
+              `;
+            }).join("");
+
+        container.innerHTML = `
+          <div style="${cardStyle}">
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; gap:10px;">
+              <div>
+                <h2 style="font-size:16px; margin:0;">Dnevna norma po nalozima (450 min)</h2>
+                <p style="font-size:12px; color:#94a3b8; margin:4px 0 0 0;">
+                  Čekirano: ${checkedMin} / ${data.settings.dailyNormMinutes} min (${normPct.toFixed(1)}%)
+                </p>
+              </div>
+              <input type="date" value="${selectedOrderDate}" onchange="changeOrderDate(this.value)" style="${inputStyle} width:auto;" />
+            </div>
+            <div style="width:100%; height:14px; background:#1e293b; border-radius:999px; overflow:hidden; margin-top:12px;">
+              <div style="width:${Math.min(normPct, 100)}%; height:100%; background:${normPct >= 100 ? "#10b981" : "#f59e0b"};"></div>
+            </div>
+          </div>
+
+          <form onsubmit="addWorkOrder(event)" style="${cardStyle}">
+            <h3 style="font-size:16px; margin:0 0 12px 0;">Dodaj nalog za ${selectedOrderDate}</h3>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px;">
+              <div>
+                <label style="${labelStyle}">Ime komada / nalog</label>
+                <input type="text" id="oPart" placeholder="npr. Osovina M24" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Minutaža sa naloga</label>
+                <input type="number" step="0.5" id="oMinutes" placeholder="npr. 150" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle} color:#34d399;">Prošli kontrolu (kom)</label>
+                <input type="number" min="0" id="oGood" placeholder="npr. 14" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle} color:#f87171;">Blokirani / Škart (kom)</label>
+                <input type="number" min="0" id="oBad" value="0" style="${inputStyle}" />
+              </div>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:12px; margin-top:14px;">
+              <label style="display:flex; align-items:center; gap:8px; font-size:14px; cursor:pointer;">
+                <input type="checkbox" id="oChecked" checked />
+                Čekirano za današnji dan (450 min)
+              </label>
+              <button type="submit" style="${btnPrimary}">+ Dodaj nalog</button>
+            </div>
+          </form>
+
+          <div style="${cardStyle}">
+            <h3 style="font-size:16px; margin:0 0 10px 0;">Nalozi za datum: ${selectedOrderDate}</h3>
+            ${ordersHtml}
+          </div>
+        `;
+      }
+
+      // TAB 5: POREĐENJE PLATE
+      if (activeTab === 5) {
+        const monthsSet = new Set([selectedMonth]);
+        data.shiftLogs.forEach(s => monthsSet.add(s.date.slice(0, 7)));
+        data.actualSalaries.forEach(a => monthsSet.add(a.month));
+
+        const rows = Array.from(monthsSet).sort().map(m => {
+          const logs = data.shiftLogs.filter(s => s.date.startsWith(m));
+          let earned = 0;
+          logs.forEach(l => earned += calculateShiftPay(l).total);
+          if (logs.length > 0) earned += data.settings.transportMonthly;
+
+          const act = data.actualSalaries.find(a => a.month === m);
+          const actual = act ? act.actualPaid : 0;
+          const diff = actual > 0 ? actual - earned : 0;
+          return { month: m, earned, actual, diff, note: act ? act.note : "" };
+        });
+
+        const maxVal = Math.max(...rows.flatMap(r => [r.earned, r.actual]), 1000);
+
+        const barsHtml = rows.map(r => {
+          const w1 = Math.min((r.earned / maxVal) * 100, 100);
+          const w2 = Math.min((r.actual / maxVal) * 100, 100);
+          const hasAct = r.actual > 0;
+          return `
+            <div style="background:#020617; border:1px solid #1e293b; border-radius:10px; padding:14px; margin-bottom:12px;">
+              <div style="display:flex; justify-content:space-between; margin-bottom:10px;">
+                <strong>${r.month}</strong>
+                ${hasAct
+                  ? `<strong style="font-size:12px; color:${r.diff >= 0 ? "#34d399" : "#f87171"};">${r.diff >= 0 ? `U plusu +${r.diff.toFixed(2)} KM` : `Manje za ${Math.abs(r.diff).toFixed(2)} KM`}</strong>`
+                  : `<span style="font-size:12px; color:#64748b;">Nije unesena isplata</span>`
+                }
+              </div>
+
+              <div style="margin-bottom:8px;">
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#94a3b8;">
+                  <span>Tvoja evidencija</span>
+                  <span style="color:#38bdf8;">${r.earned.toFixed(2)} KM</span>
+                </div>
+                <div style="width:100%; height:10px; background:#1e293b; border-radius:999px;">
+                  <div style="width:${w1}%; height:100%; background:#0ea5e9; border-radius:999px;"></div>
+                </div>
+              </div>
+
+              <div>
+                <div style="display:flex; justify-content:space-between; font-size:12px; color:#94a3b8;">
+                  <span>Stvarno dobio</span>
+                  <span style="color:#34d399;">${hasAct ? r.actual.toFixed(2) + " KM" : "—"}</span>
+                </div>
+                <div style="width:100%; height:10px; background:#1e293b; border-radius:999px;">
+                  <div style="width:${w2}%; height:100%; background:#10b981; border-radius:999px;"></div>
+                </div>
+              </div>
+              ${r.note ? `<p style="font-size:12px; color:#94a3b8; font-style:italic; margin:8px 0 0 0;">Napomena: ${r.note}</p>` : ""}
+            </div>
+          `;
+        }).join("");
+
+        container.innerHTML = `
+          <form onsubmit="saveActualSalary(event)" style="${cardStyle}">
+            <h2 style="font-size:16px; margin:0;">Stvarno isplaćena plata (${selectedMonth})</h2>
+            <p style="font-size:12px; color:#94a3b8; margin:4px 0 12px 0;">
+              Obračunato po tvojoj evidenciji: <strong>${stats.grandTotal.toFixed(2)} KM</strong>
+            </p>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:12px;">
+              <div>
+                <label style="${labelStyle}">Stvarno isplaćeno (KM)</label>
+                <input type="number" step="0.01" id="actualPaidInput" placeholder="npr. 1450.00" style="${inputStyle}" required />
+              </div>
+              <div>
+                <label style="${labelStyle}">Napomena</label>
+                <input type="text" id="actualNoteInput" placeholder="npr. Račun + koverta" style="${inputStyle}" />
+              </div>
+            </div>
+            <div style="margin-top:14px; text-align:right;">
+              <button type="submit" style="${btnPrimary}">Sačuvaj isplatu</button>
+            </div>
+          </form>
+
+          <div style="${cardStyle}">
+            <h3 style="font-size:16px; margin:0 0 14px 0;">Dijagram: Obračunata zarada vs. Stvarna isplata</h3>
+            ${barsHtml}
+          </div>
+        `;
+      }
+    }
+
+    render();
+  </script>
+</body>
+</html>
